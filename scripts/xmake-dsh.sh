@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DSH_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-INTEGRATION_ROOT="${DSH_XMAKE_PROJECT_ROOT:-/d/codex/paletteGenerator/dsh-codex-agent}"
+INTEGRATION_ROOT="${DSH_XMAKE_PROJECT_ROOT:-/d/codex/dsh-codex-agent}"
 LAUNCHER="$INTEGRATION_ROOT/scripts/xmake-dsh.sh"
 
 if [[ ! -f "$LAUNCHER" ]]; then
