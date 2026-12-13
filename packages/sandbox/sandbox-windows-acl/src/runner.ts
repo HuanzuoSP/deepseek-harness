@@ -11,14 +11,15 @@
  *   [node, runner.js, '--workspace', <dir>, '--temp', <dir>,
  *    '--mode', <read-only|workspace-write>,
  *    ['--write-sid', <S-1-4-…>,
- *     '--temp-write-sid', <S-1-4-…>], '--', <argv...>]
+ *     '--temp-write-sid', <S-1-4-…>],
+ *    ['--private-namespace-provider', <module specifier>], '--', <argv...>]
  *
  * Modes:
  *  - workspace-write: the workspace and temp directories carry distinct
  *    capability-SID Write grants; other ACL-addressable writes are denied
  *    except for the documented Everyone and hard-link boundaries.
- *  - read-only: no capability-SID grants; the restricting list carries no
- *    capability SID, so a standing grant ACE from an earlier
+ *  - read-only: no filesystem write capability-SID grants; the restricting
+ *    list may carry the opt-in provider capability, so a standing grant ACE from an earlier
  *    workspace-write period stays inert. BOTH modes drop Authenticated Users
  *    (CIM unavailable — documented in README) and INTERACTIVE/LOCAL (the
  *    Public tree writes are denied); the two lists share the keep-alive group
@@ -50,6 +51,7 @@ import { join } from 'node:path'
 
 import { win32 } from './ffi.ts'
 import { AclSandbox, assertTempRootOutsideWorkspace } from './index.ts'
+import type { PrivateNamespaceProvider } from './private-namespace.ts'
 import { tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
 
 const RUNNER_SIGNATURE = 'windows-acl-run'
@@ -69,6 +71,7 @@ interface ParsedArgs {
   mode: 'read-only' | 'workspace-write'
   writeSid: string | undefined
   tempWriteSid: string | undefined
+  privateNamespaceProvider: string | undefined
   command: string
   args: string[]
 }
@@ -79,6 +82,7 @@ function parseArgs(raw: string[]): ParsedArgs {
   let mode: string | undefined
   let writeSid: string | undefined
   let parsedTempWriteSid: string | undefined
+  let privateNamespaceProvider: string | undefined
   let index = 0
   for (; index < raw.length; index++) {
     const token = raw[index]
@@ -95,6 +99,7 @@ function parseArgs(raw: string[]): ParsedArgs {
       case '--mode': mode = value; break
       case '--write-sid': writeSid = value; break
       case '--temp-write-sid': parsedTempWriteSid = value; break
+      case '--private-namespace-provider': privateNamespaceProvider = value; break
       default: fail(`unknown argument: ${token}`)
     }
   }
@@ -104,7 +109,34 @@ function parseArgs(raw: string[]): ParsedArgs {
   const argv = raw.slice(index)
   const command = argv[0]
   if (command === undefined) fail('missing command after --')
-  return { workspace, temp, mode, writeSid, tempWriteSid: parsedTempWriteSid, command, args: argv.slice(1) }
+  return { workspace, temp, mode, writeSid, tempWriteSid: parsedTempWriteSid, privateNamespaceProvider, command, args: argv.slice(1) }
+}
+
+/**
+ * Load the provider module the seam selected. A missing or incompatible
+ * provider fails the runner (exit 127), never starts an unconfined child.
+ * @param specifier - module specifier or file URL resolved by Node.
+ * @returns the provider object.
+ */
+async function loadPrivateNamespaceProvider(specifier: string): Promise<PrivateNamespaceProvider> {
+  let loaded: unknown
+  try {
+    loaded = await import(specifier)
+  } catch (error) {
+    fail(`cannot load --private-namespace-provider ${specifier}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const exports = loaded as { provider?: unknown; default?: unknown; describe?: unknown }
+  // Accept a named `provider` export, a default export, or a module that
+  // implements the contract itself (contractVersion + describe).
+  const candidate = exports.provider ?? exports.default ?? (typeof exports.describe === 'function' ? loaded : undefined)
+  if (typeof candidate !== 'object' || candidate === null) {
+    fail(`--private-namespace-provider ${specifier} does not export a provider`)
+  }
+  const provider = candidate as PrivateNamespaceProvider
+  if (provider.contractVersion !== 1) {
+    fail(`unsupported private namespace provider contract version: ${String(provider.contractVersion)}`)
+  }
+  return provider
 }
 
 function requireDirectory(label: string, path: string): void {
@@ -159,6 +191,9 @@ async function main(): Promise<number> {
         privateTempSid = tempWriteSid(privateTempDir)
       }
     }
+    const privateNamespace = parsed.privateNamespaceProvider === undefined
+      ? undefined
+      : await loadPrivateNamespaceProvider(parsed.privateNamespaceProvider)
     sandbox = new AclSandbox({
       writableDirs: parsed.mode === 'workspace-write' ? [parsed.workspace] : [],
       tempDir: privateTempDir,
@@ -166,6 +201,7 @@ async function main(): Promise<number> {
       ...writeSid === undefined ? {} : { writeSid },
       ...privateTempSid === undefined ? {} : { tempWriteSid: privateTempSid },
       manageDacls: !seamManaged,
+      ...privateNamespace === undefined ? {} : { privateNamespace },
     })
     await sandbox.init()
     initialized = true

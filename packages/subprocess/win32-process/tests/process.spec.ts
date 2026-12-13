@@ -81,6 +81,19 @@ describe('spawnInheritedJobProcess', () => {
     expect(events.indexOf('assign')).toBeLessThan(events.indexOf('resume'))
   })
 
+  it('temporarily inherits additional caller-owned handles into the restricted child', () => {
+    const namespace = 108n as NativePtr
+    const { api, events } = inheritedApi()
+    const child = spawnInheritedJobProcess(api, {
+      command: 'bash.exe', args: ['-c', 'true'], cwd: 'C:\\work', token,
+      additionalHandles: [namespace],
+    })
+    expect(child.pid).toBe(1234)
+    expect(api.setHandleInformation).toHaveBeenCalledWith(namespace, 1, 1)
+    expect(api.setHandleInformation).toHaveBeenCalledWith(namespace, 1, 0)
+    expect(events.indexOf('create')).toBeLessThan(events.lastIndexOf('restore'))
+  })
+
   it('creates suspended, assigns the Job, then resumes the restricted child', () => {
     const {
       api,

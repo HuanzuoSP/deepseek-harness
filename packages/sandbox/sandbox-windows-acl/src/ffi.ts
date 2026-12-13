@@ -82,7 +82,28 @@ export interface Win32Bindings extends Win32ProcessBindings {
     descriptor: NativePtr,
   ): number
   getTempPathW(length: number, buffer: Buffer): number
-  setEnvironmentVariableW(name: string, value: string): number
+  setEnvironmentVariableW(name: string, value: string | null): number
+  createBoundaryDescriptorW(name: string, flags: number): NativePtr
+  addSidToBoundaryDescriptor(boundaryDescriptor: NativePtr, sid: NativePtr): number
+  deleteBoundaryDescriptor(boundaryDescriptor: NativePtr): void
+  createPrivateNamespaceW(attributes: NativePtr, boundaryDescriptor: NativePtr, alias: string): NativePtr
+  closePrivateNamespace(namespace: NativePtr, flags: number): number
+  getCurrentProcess(): NativePtr
+  duplicateHandle(
+    sourceProcess: NativePtr,
+    source: NativePtr,
+    targetProcess: NativePtr,
+    target: NativePtr,
+    desiredAccess: number,
+    inherit: number,
+    options: number,
+  ): number
+  convertStringSecurityDescriptorToSecurityDescriptorW(
+    descriptor: string,
+    revision: number,
+    securityDescriptor: NativePtr,
+    size: null,
+  ): number
   setConsoleCtrlHandler(handler: null, add: number): number
   createFileW(
     fileName: string,
@@ -130,6 +151,15 @@ export function encodeUint32(slot: NativePtr, value: number): void {
 }
 
 /**
+ * Store a native pointer in an allocated pointer slot.
+ * @param slot - pointer-sized slot allocated by {@link allocPtrSlot}.
+ * @param value - pointer to store.
+ */
+export function encodePtr(slot: NativePtr, value: NativePtr): void {
+  requireKoffi().encode(slot, ffiTypes().PVOID, value)
+}
+
+/**
  * Return a Koffi pointer's numeric address for struct packing.
  * @param ptr - native pointer.
  * @returns pointer address.
@@ -145,6 +175,23 @@ export function ptrAddress(ptr: NativePtr): bigint {
  */
 export function allocBytes(length: number): NativePtr {
   return requireKoffi().alloc('uint8', length) as NativePtr
+}
+
+/**
+ * Copy bytes into native memory allocated with {@link allocBytes}.
+ * @param destination - native byte allocation.
+ * @param bytes - bytes to copy.
+ */
+export function encodeBytes(destination: NativePtr, bytes: Buffer): void {
+  requireKoffi().encode(destination, 'uint8', bytes, bytes.length)
+}
+
+/**
+ * Free native memory allocated through this module.
+ * @param allocation - Koffi-owned allocation.
+ */
+export function freeAllocation(allocation: NativePtr): void {
+  requireKoffi().free(allocation)
 }
 
 /**
@@ -264,6 +311,19 @@ function bindings(): Win32Bindings {
     ]),
     getTempPathW: bind(kernel32, 'GetTempPathW', 'uint32', ['uint32', PVOID]),
     setEnvironmentVariableW: bind(kernel32, 'SetEnvironmentVariableW', 'int', ['str16', 'str16']),
+    createBoundaryDescriptorW: bind(kernel32, 'CreateBoundaryDescriptorW', PVOID, ['str16', 'uint32']),
+    addSidToBoundaryDescriptor: bind(kernel32, 'AddSIDToBoundaryDescriptor', 'int', [PPVOID, PVOID]),
+    deleteBoundaryDescriptor: bind(kernel32, 'DeleteBoundaryDescriptor', 'void', [PVOID]),
+    createPrivateNamespaceW: bind(kernel32, 'CreatePrivateNamespaceW', PVOID, [PVOID, PVOID, 'str16']),
+    closePrivateNamespace: bind(kernel32, 'ClosePrivateNamespace', 'int', [PVOID, 'uint32']),
+    getCurrentProcess: bind(kernel32, 'GetCurrentProcess', PVOID, []),
+    duplicateHandle: bind(kernel32, 'DuplicateHandle', 'int', [PVOID, PVOID, PVOID, PPVOID, 'uint32', 'int', 'uint32']),
+    convertStringSecurityDescriptorToSecurityDescriptorW: bind(
+      advapi32,
+      'ConvertStringSecurityDescriptorToSecurityDescriptorW',
+      'int',
+      ['str16', 'uint32', PPVOID, PVOID],
+    ),
     setConsoleCtrlHandler: bind(kernel32, 'SetConsoleCtrlHandler', 'int', [PVOID, 'int']),
     createFileW: bind(kernel32, 'CreateFileW', PVOID, [
       'str16', 'uint32', 'uint32', PVOID, 'uint32', 'uint32', PVOID,

@@ -211,6 +211,7 @@ export interface RestrictingSidSet {
  * optional temp allowlists (workspace-write only; empty under read-only).
  * @param known - the well-known SIDs entering the restricting list.
  * @param mode - selects the restricting list (workspace-write adds the capability SIDs).
+ * @param additionalSids - non-filesystem restricting SIDs granted by explicit object ACLs.
  * @returns the restricted token handle.
  */
 export function createRestrictedToken(
@@ -220,12 +221,13 @@ export function createRestrictedToken(
   writeSids: readonly NativePtr[],
   known: RestrictingSidSet,
   mode: 'read-only' | 'workspace-write',
+  additionalSids: readonly NativePtr[] = [],
 ): NativePtr {
   const restrictingSids = buildRestrictingSids(mode === 'read-only'
-    ? [logonSid, known.world]
+    ? [logonSid, known.world, ...additionalSids]
     : writeSids.length === 0
       ? (() => { throw new Error('createRestrictedToken: workspace-write restricting list requires at least one write SID') })()
-      : [logonSid, known.world, ...writeSids])
+      : [logonSid, known.world, ...writeSids, ...additionalSids])
   const tokenSlot = allocPtrSlot()
   const created = api.createRestrictedToken(
     currentToken,

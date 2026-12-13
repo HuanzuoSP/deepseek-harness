@@ -35,6 +35,10 @@ Choose it for Windows compositions that confine subprocess file effects under `r
 
 `AclSandbox` spawns a confined child with captured stdio (or inherited stdio for runner-style use). It requires an explicit private temp directory, or `tempDir: null` to disable temp writes — the ambient temp root is never an implicit grant.
 
+Set `privateNamespace` to a `PrivateNamespaceProvider` (or name one with `--private-namespace-provider <specifier>` on the runner) only when the child runtime consumes a private object namespace. The provider describes the capability SID, namespace SDDL, and child environment; the sandbox materializes the namespace, adds the capability SID to the restricted token, inherits the root handle into the child, and expands `{handle}` in the environment entries. The option is disabled by default and does not change other Windows child processes. `dsh-sandbox-local` carries this per-call request as `privateNamespaceProvider` on `SandboxPolicy` and translates it to the runner switch. The MSYS2 provider ships with the `dsh-bash-ucrt64` plugin (`msys2-namespace.mjs`).
+
+Namespace SID generation currently requires the caller's user SID to use the standard `S-1-5-21-…-RID` domain form. Other account SID forms fail closed during sandbox initialization.
+
 ```ts
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -99,7 +103,7 @@ The caller's token is duplicated into a `WRITE_RESTRICTED` token whose restricti
 
 ### Modes and token lists
 
-`workspace-write` (logon SID, Everyone, workspace SID, temp SID) grants the workspace and the session's private temp subdirectory separate Write grants; `read-only` (logon SID, Everyone — no write SID) grants none. Both modes spawn a Low-integrity token, and only labeled directories stay writable for it. The keep-alive group (logon SID + Everyone) is present in both modes: without it, early DLL initialization dies with `0xC0000142` and CNG crashes pwsh with `0xE0434352`. The write SID stays out of the read-only list on purpose: the standing workspace grant from an earlier workspace-write period remains inert because the write-restricted pass-2 check grants only what the restricting list carries, while the standing security descriptor edit keeps a re-upgrade free of re-propagation.
+`workspace-write` (logon SID, Everyone, workspace SID, temp SID) grants the workspace and the session's private temp subdirectory separate Write grants; `read-only` (logon SID, Everyone — no filesystem write SID) grants none. When a `privateNamespaceProvider` is configured, both lists also include the separate namespace capability SID; it grants access only to that private object namespace, not filesystem writes. Both modes spawn a Low-integrity token, and only labeled directories stay writable for it. The keep-alive group (logon SID + Everyone) is present in both modes: without it, early DLL initialization dies with `0xC0000142` and CNG crashes pwsh with `0xE0434352`. The workspace write SID stays out of the read-only list on purpose: a standing workspace grant from an earlier workspace-write period remains inert because the write-restricted pass-2 check grants only what the restricting list carries, while the standing security descriptor edit keeps a re-upgrade free of re-propagation.
 
 NUL writes are ambient, not granted: the device DACL grants Everyone read+write+execute (`0x1201BF`), so openers whose mask fits it (cmd `> NUL`, node `\\.\NUL`) can write it in both modes. `Set-Content NUL` fails in both modes (a PowerShell/.NET-layer effect, not the device DACL), while PowerShell's `> $null` redirection keeps working.
 
@@ -190,6 +194,7 @@ These limits define when the backend is a poor fit or needs special operational 
 - **Wide-directory and FAT-volume warnings are deferred; the FAT-class residue is unverified** — the UI-side warnings are not implemented, a FAT volume as a grant root fails loudly, and a FAT-class target outside the granted roots stores no security descriptor; its effective integrity label is assigned by the system rather than recorded on the object, so the label layer's behavior there is untested. FAT stays legacy residue.
 - **The bundled diagnosis skill needs an unconfined caller** — both the classification and the repairs read or write security descriptors a confined child cannot reach, so the session must escalate that one call; with no approval channel the escalation fails closed and the path stays undiagnosed.
 - **PowerShell language mode differs by confined mode** — under `read-only`, PowerShell cannot create its AppLocker probe files in temp and conservatively starts in ConstrainedLanguage (`Add-Type`, non-core .NET static calls, COM, and reflection fail); the shipped `workspace-write` path lets the probe complete, so pwsh stays in FullLanguage unless host-wide WDAC/AppLocker policy says otherwise, while a direct `AclSandbox` with `tempDir: null` has no such guarantee. This split is PowerShell startup behavior, not part of the ACL write boundary.
+- **MSYS2 requires a matching runtime patch** — `privateNamespace` only supplies the isolated namespace and handle. MSYS2 must use a runtime patched to resolve its shared-object directories relative to that handle; an unpatched runtime still targets the global object namespace and fails under a restricted token.
 
 <a id="dev-note"></a>
 ### Dev Note

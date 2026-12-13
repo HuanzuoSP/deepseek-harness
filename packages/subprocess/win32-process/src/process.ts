@@ -103,6 +103,8 @@ export interface RestrictedProcessSpawnOptions extends ProcessSpawnOptions {
   token: NativePtr
   /** Optional control pipe inherited at the same descriptor in the payload. */
   controlFileDescriptor?: 7
+  /** Additional caller-owned handles temporarily marked inheritable for child creation. */
+  additionalHandles?: readonly NativePtr[]
 }
 
 /** Piped child resources whose process and read handles remain caller-owned. */
@@ -213,6 +215,7 @@ export function spawnPipedProcess(
   const owned = new Set<NativePtr>()
   let startupInfo: NativePtr | undefined
   let processInfo: NativePtr | undefined
+  const inheritedAdditionalHandles: NativePtr[] = []
   try {
     const stdIn = createPipe(api, owned)
     const stdOut = createPipe(api, owned)
@@ -225,6 +228,12 @@ export function spawnPipedProcess(
       if (api.setHandleInformation(handle, abi.HANDLE_FLAG_INHERIT, abi.HANDLE_FLAG_INHERIT) === 0) {
         throwLastError(api, 'SetHandleInformation', label)
       }
+    }
+    for (const handle of new Set(options.additionalHandles ?? [])) {
+      if (api.setHandleInformation(handle, abi.HANDLE_FLAG_INHERIT, abi.HANDLE_FLAG_INHERIT) === 0) {
+        throwLastError(api, 'SetHandleInformation', 'additional inherited handle')
+      }
+      inheritedAdditionalHandles.push(handle)
     }
     startupInfo = allocStartupInfo()
     encodeStartupInfo(startupInfo, {
@@ -274,6 +283,9 @@ export function spawnPipedProcess(
   } finally {
     freeNative(processInfo)
     freeNative(startupInfo)
+    for (const handle of inheritedAdditionalHandles) {
+      api.setHandleInformation(handle, abi.HANDLE_FLAG_INHERIT, 0)
+    }
   }
 }
 
@@ -414,7 +426,7 @@ function targetCarrierHandles(
 /** Shared suspended-create, Job-assignment, and resume lifecycle. */
 function spawnJobProcess(
   api: Win32ProcessBindings,
-  options: ProcessSpawnOptions,
+  options: ProcessSpawnOptions & Pick<RestrictedProcessSpawnOptions, 'additionalHandles'>,
   resolveStdio: () => ProcessStandardHandles,
   createName: 'CreateProcessAsUserW' | 'CreateProcessW',
   create: (startupInfo: NativePtr, processInfo: NativePtr) => number,
@@ -437,6 +449,12 @@ function spawnJobProcess(
     for (const [handle, label] of inherited) {
       if (api.setHandleInformation(handle, abi.HANDLE_FLAG_INHERIT, abi.HANDLE_FLAG_INHERIT) === 0) {
         throwLastError(api, 'SetHandleInformation', `${label} (enable inherit)`)
+      }
+      enabled.push(handle)
+    }
+    for (const handle of new Set(options.additionalHandles ?? [])) {
+      if (api.setHandleInformation(handle, abi.HANDLE_FLAG_INHERIT, abi.HANDLE_FLAG_INHERIT) === 0) {
+        throwLastError(api, 'SetHandleInformation', 'additional inherited handle (enable inherit)')
       }
       enabled.push(handle)
     }

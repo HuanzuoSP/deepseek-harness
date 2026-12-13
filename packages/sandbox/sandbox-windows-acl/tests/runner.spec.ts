@@ -32,6 +32,13 @@ function runRunner(args: string[], timeoutMs = 30_000) {
   })
 }
 
+it('accepts the private namespace provider as a runner option', () => {
+  const result = runRunner(['--private-namespace-provider', 'dsh-test-provider'])
+  expect(result.status).toBe(127)
+  expect(result.stderr).toContain('windows-acl-run: missing --workspace')
+  expect(result.stderr).not.toContain('unknown argument: --private-namespace-provider')
+})
+
 describe.skipIf(!isWin32 || !pwshAvailable())('windows-acl runner', () => {
   let scratchRoot!: string
   let writableDir!: string

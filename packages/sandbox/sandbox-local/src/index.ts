@@ -412,12 +412,16 @@ export class LocalSandboxProvider extends SandboxProvider {
    */
   private windowsAclRunnerArgv(policy: SandboxPolicy): string[] {
     const sessionId = policy.sessionId
+    const namespaceArgs = policy.privateNamespaceProvider === undefined
+      ? []
+      : ['--private-namespace-provider', policy.privateNamespaceProvider]
     if (sessionId === undefined || policy.mode === 'read-only') {
       return [
         ...this.windowsAclRunnerInvocation(),
         '--workspace', policy.workspaceRoot,
         '--temp', tmpdir(),
         '--mode', policy.mode,
+        ...namespaceArgs,
       ]
     }
     const temp = this.materializeAclGrant(sessionId, policy.workspaceRoot)
@@ -428,6 +432,7 @@ export class LocalSandboxProvider extends SandboxProvider {
       '--mode', policy.mode,
       '--write-sid', workspaceWriteSid(policy.workspaceRoot),
       '--temp-write-sid', temp.writeSid,
+      ...namespaceArgs,
     ]
   }
 

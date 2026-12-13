@@ -48,14 +48,18 @@ import { resolve } from 'node:path'
 import { Win32Error } from '@deepseek-ai/dsh-win32-process'
 
 import { grantWrite, revokeWrite } from './acl.ts'
-import { allocPtrSlot, decodePtr, isNullPtr, throwLastError, win32 } from './ffi.ts'
+import { allocPtrSlot, decodePtr, isNullPtr, throwLastError, throwWin32, win32 } from './ffi.ts'
 import type { NativePtr, Win32Bindings } from './ffi.ts'
 import { assertPrivateTempDisjoint } from './path-boundary.ts'
+import { createPrivateNamespace } from './private-namespace.ts'
+import type { PrivateNamespace, PrivateNamespaceProvider } from './private-namespace.ts'
 import { drainPipe, spawnSandboxed, spawnSandboxedInherited, waitForExit } from './spawn.ts'
 import { createRestrictedToken, findLogonSid, makeWellKnownSid, openCurrentProcessToken, restrictTokenIntegrity, setTokenDefaultDaclGrant } from './token.ts'
 import * as abi from './win32-abi.ts'
 
 export { AclWriteGrant } from './grant.ts'
+export { createPrivateNamespace, PrivateNamespace } from './private-namespace.ts'
+export type { PrivateNamespaceDescriptionInput, PrivateNamespaceProvider, PrivateNamespaceSpec } from './private-namespace.ts'
 export { assertTempRootOutsideWorkspace, isTempRootInsideWorkspace } from './path-boundary.ts'
 export { tempWriteSid, workspaceWriteSid } from './workspace-sid.ts'
 export { ACL_DIAGNOSIS_SKILL, registerAclDiagnosisSkill } from './acl-skill.ts'
@@ -99,6 +103,12 @@ export interface AclSandboxOptions {
    * the caller holds the grants for its own lifetime and revokes them.
    */
   manageDacls?: boolean
+  /**
+   * Optional private object namespace provider. When set, `init()` creates
+   * one namespace, adds its capability SID to the restricting list, and
+   * injects the provider's environment and handles for the confined child.
+   */
+  privateNamespace?: PrivateNamespaceProvider
 }
 
 /** Per-spawn options: the program, its argv/cwd, and the stdio shape. */
@@ -171,11 +181,13 @@ export class AclSandbox {
   readonly mode: 'read-only' | 'workspace-write'
   private readonly tempDirOption: string | null | undefined
   private readonly manageDacls: boolean
+  private readonly privateNamespaceProvider: PrivateNamespaceProvider | undefined
   private tempDirResolved: string | null | undefined
   private api: Win32Bindings | undefined
   private token: NativePtr | undefined
   private writeSidPtr: NativePtr | undefined
   private tempWriteSidPtr: NativePtr | undefined
+  private namespace: PrivateNamespace | undefined
   /** The well-known/logon SID allocations init() makes; freed by dispose() alongside the write SIDs. */
   private sidAllocations: NativePtr[] = []
   private grantedPaths: Array<{ path: string; sidPtr: NativePtr }> = []
@@ -183,6 +195,7 @@ export class AclSandbox {
   constructor(options: AclSandboxOptions) {
     this.mode = options.mode
     this.manageDacls = options.manageDacls ?? true
+    this.privateNamespaceProvider = options.privateNamespace
     this.writableDirs = options.writableDirs.map((directory) => {
       const absolute = resolve(directory)
       if (!existsSync(absolute) || !statSync(absolute).isDirectory()) {
@@ -281,11 +294,15 @@ export class AclSandbox {
       }
       const logonSid = findLogonSid(api, currentToken)
       this.sidAllocations.push(logonSid)
+      if (this.privateNamespaceProvider !== undefined) {
+        this.namespace = createPrivateNamespace(api, currentToken, logonSid, this.privateNamespaceProvider)
+      }
       const writeSids = [this.writeSidPtr, this.tempWriteSidPtr].filter((sid): sid is NativePtr => sid !== undefined)
       restrictedToken = createRestrictedToken(
         api, currentToken, logonSid, writeSids,
         { world: worldSid },
         this.mode,
+        this.namespace === undefined ? [] : [this.namespace.sid],
       )
       restrictTokenIntegrity(api, restrictedToken, lowLabelSid)
       this.token = restrictedToken
@@ -317,6 +334,13 @@ export class AclSandbox {
       if (restrictedToken !== undefined && api.closeHandle(restrictedToken) === 0) {
         cleanupFailures.push(new Win32Error('CloseHandle', api.getLastError(), 'restricted token after init failure'))
       }
+      if (this.namespace !== undefined) {
+        try {
+          this.namespace.destroy(api)
+        } catch (cleanupError) {
+          cleanupFailures.push(cleanupError)
+        }
+      }
       for (const grant of this.grantedPaths) {
         try {
           revokeWrite(api, grant.path, grant.sidPtr)
@@ -333,6 +357,7 @@ export class AclSandbox {
       this.token = undefined
       this.writeSidPtr = undefined
       this.tempWriteSidPtr = undefined
+      this.namespace = undefined
       this.tempDirResolved = undefined
       this.grantedPaths = []
       if (cleanupFailures.length > 0) {
@@ -364,12 +389,39 @@ export class AclSandbox {
     }
     const args = options.args ?? []
     const cwd = options.cwd ?? process.cwd()
+    const namespace = this.namespace
+    const additionalHandles = namespace === undefined ? [] : [...namespace.handles]
+    const namespaceEnvironment = namespace === undefined ? [] : namespace.environment
+    const previousNamespaceEnvironment = namespaceEnvironment.map(([name]) => [name, process.env[name] ?? null] as const)
+    const restoreNamespaceEnvironment = (): void => {
+      if (namespace === undefined) return
+      for (const [name, value] of previousNamespaceEnvironment) {
+        if (api.setEnvironmentVariableW(name, value) === 0) {
+          process.stderr.write(`dsh-sandbox-windows-acl: failed to restore ${name} (Win32 ${api.getLastError()})\n`)
+        }
+      }
+    }
+    if (namespace !== undefined) {
+      for (const [name, value] of namespaceEnvironment) {
+        if (api.setEnvironmentVariableW(name, value) === 0) {
+          const win32Code = api.getLastError()
+          restoreNamespaceEnvironment()
+          throwWin32(api, 'SetEnvironmentVariableW', win32Code, name)
+        }
+      }
+    }
 
     if (options.stdio === 'inherit') {
-      const native = spawnSandboxedInherited(api, token, {
-        command: options.command, args, cwd,
-        ...options.controlFileDescriptor === undefined ? {} : { controlFileDescriptor: options.controlFileDescriptor },
-      })
+      let native: ReturnType<typeof spawnSandboxedInherited>
+      try {
+        native = spawnSandboxedInherited(api, token, {
+          command: options.command, args, cwd,
+          ...options.controlFileDescriptor === undefined ? {} : { controlFileDescriptor: options.controlFileDescriptor },
+          ...additionalHandles.length === 0 ? {} : { additionalHandles },
+        })
+      } finally {
+        restoreNamespaceEnvironment()
+      }
       let exitCodePromise: Promise<number> | undefined
       return {
         pid: native.pid,
@@ -382,7 +434,15 @@ export class AclSandbox {
       }
     }
 
-    const native = spawnSandboxed(api, token, { command: options.command, args, cwd })
+    let native: ReturnType<typeof spawnSandboxed>
+    try {
+      native = spawnSandboxed(api, token, {
+        command: options.command, args, cwd,
+        ...additionalHandles.length === 0 ? {} : { additionalHandles },
+      })
+    } finally {
+      restoreNamespaceEnvironment()
+    }
     const stdout = drainPipe(api, native.stdoutRead)
     const stderr = drainPipe(api, native.stderrRead)
     // waitForExit is deliberately NOT started here: WaitForSingleObject blocks
@@ -432,6 +492,13 @@ export class AclSandbox {
         failures.push(error)
       }
     }
+    if (this.namespace !== undefined) {
+      try {
+        this.namespace.destroy(api)
+      } catch (error) {
+        failures.push(error)
+      }
+    }
     for (const sidPtr of this.sidAllocations.splice(0)) {
       freeSidBestEffort(api, sidPtr, 'init SID allocation', failures)
     }
@@ -439,6 +506,7 @@ export class AclSandbox {
     this.token = undefined
     this.writeSidPtr = undefined
     this.tempWriteSidPtr = undefined
+    this.namespace = undefined
     this.grantedPaths = []
     if (failures.length > 0) {
       throw new AggregateError(failures, `AclSandbox dispose completed with ${failures.length} cleanup failure(s)`)

@@ -36,10 +36,14 @@ export const LUA_TOKEN = 0x4
 export const WRITE_RESTRICTED = 0x8
 /** WELL_KNOWN_SID_TYPE value for Everyone. */
 export const WinWorldSid = 1
+/** DuplicateHandle option that preserves the source handle's access mask. */
+export const DUPLICATE_SAME_ACCESS = 0x00000002
 /** TOKEN_INFORMATION_CLASS value for token groups. */
 export const TokenGroups = 2
 /** TOKEN_INFORMATION_CLASS value for the token default DACL. */
 export const TokenDefaultDacl = 6
+/** TOKEN_INFORMATION_CLASS value for the token user SID. */
+export const TokenUser = 1
 /** SECURITY_INFORMATION flag selecting the DACL. */
 export const DACL_SECURITY_INFORMATION = 0x00000004
 /** SECURITY_INFORMATION flag selecting the mandatory integrity label. */

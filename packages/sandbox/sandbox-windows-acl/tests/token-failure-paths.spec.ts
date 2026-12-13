@@ -456,6 +456,31 @@ describe('createRestrictedToken failure paths', () => {
     expect(createRestrictedToken(api, 1n as NativePtr, logon, [3n as NativePtr], { world: 2n as NativePtr }, 'workspace-write')).toBe(9n)
   })
 
+  it('includes the namespace capability in the read-only and workspace-write restricting lists', () => {
+    const logon = allocBytes(12)
+    const namespaceSid = allocBytes(12)
+    const writeSid = allocBytes(12)
+    const readOnlyCapture: Buffer[] = []
+    const workspaceCapture: Buffer[] = []
+    const create = vi.fn((
+      _existing: unknown, _flags: unknown, _dc: unknown, _ds: unknown, _pc: unknown, _pd: unknown,
+      _count: number, sids: Buffer, slot: NativePtr,
+    ) => {
+      koffi.encode(slot, PVOID, 9n)
+      if (readOnlyCapture.length === 0) readOnlyCapture.push(Buffer.from(sids))
+      else workspaceCapture.push(Buffer.from(sids))
+      return 1
+    })
+    const api = { createRestrictedToken: create } as unknown as Win32Bindings
+    createRestrictedToken(api, 1n as NativePtr, logon, [], { world: 2n as NativePtr }, 'read-only', [namespaceSid])
+    createRestrictedToken(api, 1n as NativePtr, logon, [writeSid], { world: 2n as NativePtr }, 'workspace-write', [namespaceSid])
+
+    expect(readOnlyCapture[0]?.length).toBe(3 * abi.SID_AND_ATTRIBUTES_SIZE)
+    expect(readOnlyCapture[0]?.readBigUInt64LE(2 * abi.SID_AND_ATTRIBUTES_SIZE)).toBe(BigInt(namespaceSid))
+    expect(workspaceCapture[0]?.length).toBe(4 * abi.SID_AND_ATTRIBUTES_SIZE)
+    expect(workspaceCapture[0]?.readBigUInt64LE(3 * abi.SID_AND_ATTRIBUTES_SIZE)).toBe(BigInt(namespaceSid))
+  })
+
   it('reports when CreateRestrictedToken fails', () => {
     const api = {
       createRestrictedToken: vi.fn(() => 0),

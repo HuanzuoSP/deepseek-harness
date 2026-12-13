@@ -446,6 +446,20 @@ describe('the windows-acl probe (runner invocation contract)', () => {
     expect(confined.runnerFailureRules).toEqual([{ allowedExitCodes: [127], fatalSignatures: ['windows-acl-run: '] }])
   })
 
+  it('forwards a private namespace provider request only to the Windows ACL runner', async () => {
+    const { ctx, sandbox } = await setup({}, {
+      chain: ['windows-acl'],
+      windowsAclRunnerArgs: ['node', 'windows-acl-runner.js'],
+    })
+    const regular = await sandbox.confine(['bash.exe'], RO)
+    const requested = await sandbox.confine(['bash.exe'], { ...RO, privateNamespaceProvider: 'dsh-test-provider' })
+    expect(regular.argv).not.toContain('--private-namespace-provider')
+    expect(requested.argv).toContain('--private-namespace-provider')
+    expect(requested.argv[requested.argv.indexOf('--private-namespace-provider') + 1]).toBe('dsh-test-provider')
+    expect(requested.argv.indexOf('--private-namespace-provider')).toBeLessThan(requested.argv.indexOf('--'))
+    await ctx.fiber.dispose()
+  })
+
   it('reads a failing probe as unusable and walks to the next rung', async () => {
     const probeWindowsAcl = vi.fn(() => false)
     const { sandbox } = await setup({}, { chain: ['windows-acl', 'bwrap'], probeWindowsAcl, probeBwrap: () => true })

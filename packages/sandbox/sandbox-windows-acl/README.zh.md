@@ -35,6 +35,10 @@ kind: "package-library"
 
 `AclSandbox` 以捕获 stdio 的方式 spawn 受限子进程（runner 风格使用可用继承 stdio）。它要求显式提供私有临时目录，或用 `tempDir: null` 禁用临时写入——环境临时根目录绝不会被隐式授权。
 
+只有在子运行时需要私有对象命名空间时才设置 `privateNamespace`（`PrivateNamespaceProvider`），或让 runner 用 `--private-namespace-provider <specifier>` 指定模块。Provider 只描述 capability SID、命名空间 SDDL 与子进程环境；沙箱负责创建命名空间、把 capability SID 加入受限令牌、把根句柄继承给子进程，并展开环境条目里的 `{handle}`。此选项默认关闭，不改变其他 Windows 子进程。`dsh-sandbox-local` 通过每次调用的 `SandboxPolicy.privateNamespaceProvider` 传递请求并转换为 runner 参数。MSYS2 的 provider 随 `dsh-bash-ucrt64` 插件发布（`msys2-namespace.mjs`）。
+
+目前命名空间 SID 的生成要求调用方用户 SID 使用标准的 `S-1-5-21-…-RID` 域格式。其他账户 SID 格式会在沙箱初始化时拒绝启动，不会降级放宽。
+
 ```ts
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -101,7 +105,7 @@ rmSync(tempDir, { recursive: true, force: true })
 
 ### 模式与令牌列表
 
-`workspace-write`（登录 SID、Everyone、工作区 SID、临时 SID）为工作区与会话的私有临时子目录分别授予 Write；`read-only`（登录 SID、Everyone——不含写入 SID）不授予任何内容。两种模式都 spawn 降级为 Low 完整性的令牌，对它而言只有被标记 Low 的目录保持可写。保活组（登录 SID + Everyone）在两种模式下都存在：没有它，早期 DLL 初始化会以 `0xC0000142` 死亡、CNG 会让 pwsh 以 `0xE0434352` 崩溃。写入 SID 有意留在 read-only 列表之外：先前 workspace-write 时期留下的常驻授权 ACE 仍然失效，因为 write-restricted 的 pass-2 检查只授予 restricting 列表所携带的内容，而常驻安全描述符改动让重新升级免于重新传播。
+`workspace-write`（登录 SID、Everyone、工作区 SID、临时 SID）为工作区与会话的私有临时子目录分别授予 Write；`read-only`（登录 SID、Everyone——不含文件系统写入 SID）不授予任何文件系统写入能力。配置了 `privateNamespaceProvider` 时，两种列表还会加入独立的 namespace capability SID；它只允许访问该私有对象命名空间，不授予文件系统写入。两种模式都 spawn 降级为 Low 完整性的令牌，对它而言只有被标记 Low 的目录保持可写。保活组（登录 SID + Everyone）在两种模式下都存在：没有它，早期 DLL 初始化会以 `0xC0000142` 死亡、CNG 会让 pwsh 以 `0xE0434352` 崩溃。工作区写入 SID 有意留在 read-only 列表之外：先前 workspace-write 时期留下的常驻授权 ACE 仍然失效，因为 write-restricted 的 pass-2 检查只授予 restricting 列表所携带的内容，而常驻安全描述符改动让重新升级免于重新传播。
 
 NUL 写入是环境性的、不是被授权的：设备 DACL 授予 Everyone 读+写+执行（`0x1201BF`），因此访问掩码落在其内的打开者（cmd 的 `> NUL`、node 的 `\\.\NUL`）在两种模式下都能写。`Set-Content NUL` 在两种模式下都失败（PowerShell/.NET 层效应，非设备 DACL 所致），而 PowerShell 的 `> $null` 重定向不受影响。
 
@@ -192,6 +196,7 @@ Windows 上多一个目录条目：技能描述随目录进入上下文，正文
 - **宽目录与 FAT 卷警告已推迟；FAT 类残留未经验证。** UI 侧警告尚未实现，FAT 卷作为授权根会大声失败，而授权根之外的 FAT 类目标不存储安全描述符；其有效完整性标签由系统分配而非记录在对象上，因此标签层在该处的行为未经测试。FAT 仍被视为遗留残留。
 - **随包发布的诊断技能需要不受限的调用者。** 无论分类还是修复，都要读写受限子进程够不到的安全描述符，因此会话必须为那一次调用升权；没有审批通道时升权 fail-closed，该路径保持未诊断。
 - **PowerShell 语言模式因受限模式而异。** 在 `read-only` 下，PowerShell 无法在临时目录中创建 AppLocker 探针文件，因此会保守地以 ConstrainedLanguage 启动（`Add-Type`、非核心 .NET 静态调用、COM 与反射失败）；交付的 `workspace-write` 路径可让探针完成，因此除非主机范围的 WDAC/AppLocker 策略另有规定，否则 pwsh 保持 FullLanguage，而直接使用 `AclSandbox` 并配置 `tempDir: null` 时则没有这一保证。这一区别属于 PowerShell 启动行为，不是 ACL 写入边界的一部分。
+- **MSYS2 需要对应的运行时补丁。** `privateNamespace` 只负责提供隔离命名空间与句柄；MSYS2 必须使用相应补丁把共享对象目录解析到该句柄下。未打补丁的运行时仍访问全局对象命名空间，并在受限令牌下失败。
 
 <a id="dev-note"></a>
 ### 开发备注

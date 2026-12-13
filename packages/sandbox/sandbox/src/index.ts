@@ -74,6 +74,12 @@ export interface SandboxExecutionPolicy {
    * for agentless calls, which fall back to per-call backend state.
    */
   sessionId?: SessionId
+  /**
+   * Module specifier of a private-object-namespace provider the Windows ACL
+   * runner loads for the confined child. Absent means the child uses the
+   * system object namespace; other platform runners ignore it.
+   */
+  privateNamespaceProvider?: string
 }
 
 /**
