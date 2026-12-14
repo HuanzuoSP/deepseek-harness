@@ -12,6 +12,26 @@ function transportPair() {
 }
 
 describe('JsonRpcLineTransport', () => {
+  it.each([true, false])('skips late replies after output.end (reject=%s)', async (reject) => {
+    const { aToB, bToA, b } = transportPair()
+    const errors: Error[] = []
+    bToA.on('error', error => errors.push(error))
+    const gate = Promise.withResolvers<void>()
+    b.onRequest(async () => {
+      await gate.promise
+      if (reject) throw new Error('late failure')
+      return 'late result'
+    })
+    b.start()
+    aToB.write('{"jsonrpc":"2.0","id":1,"method":"slow"}\n')
+    bToA.end()
+    gate.resolve()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(errors).toEqual([])
+    await expect(b.flush()).rejects.toThrow('JSON-RPC output closed')
+    b.close()
+  })
+
   it('supports bidirectional requests and notifications over newline-delimited JSON-RPC', async () => {
     const { a, b } = transportPair()
     const notifications: Record<string, unknown>[] = []
@@ -225,6 +245,35 @@ describe('JsonRpcLineTransport', () => {
     const transport = new JsonRpcLineTransport(new PassThrough(), output as never)
 
     await expect(transport.flush()).rejects.toThrow('flush failed')
+  })
+
+  it('rejects writes to an already ended output before start', async () => {
+    const { b, bToA } = transportPair()
+    bToA.end()
+    await expect(b.request('closed', {})).rejects.toThrow('JSON-RPC output closed')
+    b.notify('ignored')
+    b.close()
+  })
+
+  it('rejects pending requests on async output failure and detaches listeners', async () => {
+    const { b, bToA } = transportPair()
+    b.start()
+    const pending = b.request('pending', {})
+    bToA.destroy(new Error('peer gone'))
+    await expect(pending).rejects.toThrow('peer gone')
+    await expect(b.request('later', {})).rejects.toThrow('peer gone')
+    b.close()
+    expect(bToA.listenerCount('error')).toBe(0)
+  })
+
+  it('drops in-flight responses after explicit close even while output is writable', async () => {
+    const { aToB, bToA, b } = transportPair()
+    b.onRequest(async () => 'late')
+    b.start()
+    aToB.write('{"jsonrpc":"2.0","id":1,"method":"slow"}\n')
+    b.close()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(bToA.readableLength).toBe(0)
   })
 
   it('rejects pending requests when the input closes', async () => {

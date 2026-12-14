@@ -66,6 +66,7 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   private buffer = ''
   private failure: Error | undefined
   private readonly decoder = new StringDecoder('utf8')
+  private outputFailure: Error | undefined
   private started = false
   private requestHandler: RequestHandler | undefined
   private notificationHandler: NotificationHandler | undefined
@@ -80,6 +81,9 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   start(): void {
     if (this.started) return
     this.started = true
+    this.output.on('error', this.onOutputError)
+    this.output.on('finish', this.onOutputClosed)
+    this.output.on('close', this.onOutputClosed)
     this.input.on('data', this.onData)
     this.input.on('error', this.onInputError)
     this.input.on('end', this.onInputEnd)
@@ -93,7 +97,12 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
     this.input.off('data', this.onData)
     this.input.off('error', this.onInputError)
     this.input.off('end', this.onInputEnd)
-    this.failPending(new Error('JSON-RPC transport closed'))
+    if (this.started) {
+      this.output.off('error', this.onOutputError)
+      this.output.off('finish', this.onOutputClosed)
+      this.output.off('close', this.onOutputClosed)
+    }
+    this.onOutputError(new Error('JSON-RPC transport closed'))
   }
 
   /**
@@ -171,6 +180,10 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
    */
   flush(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      if (!this.canWrite()) {
+        reject(this.outputFailure)
+        return
+      }
       this.output.write('', (error) => {
         if (error) reject(error)
         else resolve()
@@ -264,7 +277,32 @@ export class JsonRpcLineTransport implements JsonRpcTransportPeer {
   }
 
   private write(message: Record<string, unknown>): void {
-    this.output.write(`${JSON.stringify(message)}\n`)
+    if (!this.canWrite()) return
+    const frame = `${JSON.stringify(message)}\n`
+    try {
+      this.output.write(frame)
+    } catch (error) {
+      this.onOutputError(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  // Input EOF may still leave a writable half open for in-flight replies.
+  private canWrite(): boolean {
+    if (this.outputFailure) return false
+    if (this.output.destroyed || this.output.writableEnded || this.output.writable === false) {
+      this.onOutputClosed()
+      return false
+    }
+    return true
+  }
+
+  private readonly onOutputClosed = (): void => {
+    this.onOutputError(new Error('JSON-RPC output closed'))
+  }
+
+  private readonly onOutputError = (error: Error): void => {
+    this.outputFailure ??= error
+    this.failPending(this.outputFailure)
   }
 
   private failPending(error: Error): void {
