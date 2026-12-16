@@ -13,8 +13,12 @@ export function buildCuaAnimator(root: string, target: { platform: string; arch:
   const plugin = join(root, 'node_modules/@deepseek-ai/dsh-cua-animations')
   if (!existsSync(join(plugin, 'package.json'))) return
   const native = join(plugin, 'native')
+  // Own portable flow: the animator is .NET-only, so a host without MSVC can
+  // still publish it. Use the MSVC developer environment when present.
+  let environment: NodeJS.ProcessEnv = process.env
+  try { environment = nativeBuildEnvironment(target.arch) } catch { /* dotnet needs no MSVC environment */ }
   execFileSync(process.execPath, [join(native, 'build.mjs'), '--arch', target.arch],
-    { cwd: plugin, env: nativeBuildEnvironment(target.arch), stdio: 'inherit' })
+    { cwd: plugin, env: environment, stdio: 'inherit' })
   const platform = `${target.platform}-${target.arch}`
   const prefix = join(native, 'bin', platform, 'dsh-cua-animator')
   const bytes = readFileSync(target.platform === 'win32' ? prefix + '.exe' : prefix)

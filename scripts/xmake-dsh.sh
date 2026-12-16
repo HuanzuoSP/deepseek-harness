@@ -12,4 +12,15 @@ if [[ ! -f "$LAUNCHER" ]]; then
 fi
 
 export DSH_SOURCE_ROOT="${DSH_SOURCE_ROOT:-$DSH_ROOT}"
-exec bash "$LAUNCHER" dsh-desktop "$@"
+
+DSH_VERSION_ARGS=()
+if [[ "${1:-}" == "--dsh" ]]; then
+  if [[ "$#" -lt 2 ]]; then
+    echo "Usage: bash scripts/xmake-dsh.sh [--dsh alpha|rc1] [xmake options]" >&2
+    exit 2
+  fi
+  DSH_VERSION_ARGS=("$1" "$2")
+  shift 2
+fi
+
+exec bash "$LAUNCHER" "${DSH_VERSION_ARGS[@]}" dsh-desktop "$@"
