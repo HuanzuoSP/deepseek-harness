@@ -199,6 +199,20 @@ describe('goal-round outcome policy', () => {
 })
 
 describe('same-session goal driving', () => {
+  it.each([
+    ['当前没有可调用的工具', 1],
+    ['等待后台任务，目前没有可调用的工具', 0],
+    ['Drafting another paragraph', 0],
+  ] as const)('diagnoses repeated tool absence once without changing the cap: %s', async (reply, expected) => {
+    const test = await harness(Array.from({ length: 60 }, () => textResponse(reply)))
+    const warn = vi.spyOn(test.ctx.logger, 'warn')
+    test.ctx.goals.create(test.agent, { objective: 'controlled continuation', maxGoalRounds: 60 })
+    const goal = await waitForGoal(test.ctx, test.agent, value => value?.phase === 'blocked')
+    expect(goal?.roundsStarted).toBe(60)
+    expect(goal?.blockedReason?.code).toBe('round-limit')
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('request tools='))).toHaveLength(expected)
+  })
+
   it('admits exact numbered rounds until the durable round cap', async () => {
     const test = await harness([textResponse('round one'), textResponse('round two')])
     const created = test.ctx.goals.create(test.agent, { objective: 'finish twice', maxGoalRounds: 2 })

@@ -33,12 +33,16 @@ interface RoundAttempt extends RoundIdentity {
   phase: 'queued' | 'claimed' | 'admitted'
   cancelled: boolean
   stale: boolean
+  calledTool?: boolean
+  reportedMissing?: boolean
 }
 
 /** Serialized process-local scheduling state for one exact Agent lifecycle. */
 interface DriverState {
   readonly agent: Agent
   attempt: RoundAttempt | undefined
+  missingRounds?: number
+  toolCount?: number
   competingQueued: boolean
   needsCheckpoint: boolean
   requested: boolean
@@ -74,7 +78,7 @@ function renderThrown(value: unknown): string {
 }
 
 /** Install automatic same-session continuation and its race fences. */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } = {}): void {
   const states = new Map<Agent, DriverState>()
   // Releases drivers still joining subagents when the plugin unloads.
   const unloading = Promise.withResolvers<void>()
@@ -302,6 +306,7 @@ export function apply(ctx: Context): void {
     ctx.on('goal/changed', ({ agent, change }) => {
       const state = stateFor(agent)
       state.needsCheckpoint = true
+      state.missingRounds = 0
       // A host-initiated pause stops goal execution: abort the live turn so the
       // model cannot keep acting or resume in the same turn. A model-initiated
       // pause (update_goal inside its own turn) finishes normally.
@@ -343,9 +348,34 @@ export function apply(ctx: Context): void {
         case 'user/message':
           if (state.attempt !== undefined && event.data.id === state.attempt.messageId) {
             state.attempt.phase = 'admitted'
+          } else {
+            state.missingRounds = 0
+            if (state.attempt) state.attempt.reportedMissing = false
           }
           return
+        case 'request/header':
+          state.toolCount = event.data.header.tools?.length ?? 0
+          return
+        case 'assistant/message': {
+          const attempt = state.attempt
+          if (config.diagnoseMissingTools === false || attempt?.phase !== 'admitted') return
+          for (const block of event.data.message.content) {
+            if (block.type === 'tool-call') attempt.calledTool = true
+            if (block.type === 'text') {
+              attempt.reportedMissing = /(?:没有|未提供|无法调用|未暴露).{0,18}工具|工具.{0,8}不可用|no (?:available |callable )?tools|tools (?:are )?unavailable/i.test(block.text)
+                && !/等待|后台任务|waiting|background job/i.test(block.text)
+            }
+          }
+          return
+        }
         case 'turn/end':
+          if (event.data.reason.kind === 'completed' && state.attempt?.reportedMissing
+            && !state.attempt.calledTool && !state.attempt.stale && !state.competingQueued) {
+            state.missingRounds = (state.missingRounds ?? 0) + 1
+            if (state.missingRounds === 3) {
+              ctx.logger.warn(`goal-round-driver: 3 rounds reported unavailable tools without calls, request tools=${state.toolCount ?? 'unknown'}`)
+            }
+          } else state.missingRounds = 0
           if (event.data.reason.kind === 'max-tokens') {
             disarm(state)
             return
