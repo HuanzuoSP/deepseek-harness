@@ -19,7 +19,14 @@ const waitSchema = z.object({
   waitId: key, sessionId: key, goalId: key, revision: z.number().int().positive(),
   condition: conditionSchema,
 })
-type Wait = z.infer<typeof waitSchema>
+/** One exact wait registration, owned by one session and goal revision. */
+interface Wait {
+  waitId: string
+  sessionId: string
+  goalId: string
+  revision: number
+  condition: GoalWaitCondition
+}
 const stateSchema = z.object({
   wait: waitSchema.nullable(),
   settled: z.record(z.string(), z.enum(['completed', 'failed', 'killed'])),
@@ -28,7 +35,9 @@ type State = z.infer<typeof stateSchema>
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
+    /** Explicit dependency registered when no independent goal work remains. */
     'goal/wait': Wait
+    /** Consumed wait and the terminal outcomes or tool recovery that satisfied it. */
     'goal/wake': Wait & { reason: string }
   }
 }

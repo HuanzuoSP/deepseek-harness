@@ -1,3 +1,4 @@
+import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session'
 import { diagnoseRound } from '../src/diagnostics.ts'
 import * as toolGoal from '@deepseek-ai/dsh-tool-goal'
 import type { ToolCallId } from '@deepseek-ai/dsh-llm'
@@ -1353,6 +1354,11 @@ describe('goal diagnostics', () => {
 })
 
 describe('explicit goal dependencies', () => {
+  it('admits both wait records on a fresh persistence reader', () => {
+    expect(KNOWN_SESSION_EVENT_TYPES.has('goal/wait')).toBe(true)
+    expect(KNOWN_SESSION_EVENT_TYPES.has('goal/wake')).toBe(true)
+  })
+
   it('reports a missing job at registration without repeatedly prompting', async () => {
     const { ctx, agent, adapter, create } = await jobHarness()
     const goal = create()
