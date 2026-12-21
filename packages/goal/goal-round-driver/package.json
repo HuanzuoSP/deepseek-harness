@@ -31,7 +31,13 @@
     "src"
   ],
   "license": "MIT",
+  "dependencies": {
+    "zod": "4.6.6"
+  },
   "peerDependencies": {
+    "@deepseek-ai/dsh-jobs": "workspace:*",
+    "@deepseek-ai/dsh-tools": "workspace:*",
+    "@deepseek-ai/dsh-session-projection": "workspace:*",
     "@deepseek-ai/dsh-agent": "workspace:*",
     "@deepseek-ai/dsh-goal": "workspace:*",
     "@deepseek-ai/dsh-llm": "workspace:*",
@@ -40,6 +46,9 @@
     "@deepseek-ai/dsh-subagent": "workspace:*"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-tool-goal": "workspace:*",
+    "@deepseek-ai/dsh-jobs": "workspace:*",
+    "@deepseek-ai/dsh-jobs-local": "workspace:*",
     "@deepseek-ai/dsh-brand": "workspace:*",
     "@deepseek-ai/dsh-agent": "workspace:*",
     "@deepseek-ai/dsh-agent-loop": "workspace:*",
@@ -54,6 +63,7 @@
     "@deepseek-ai/dsh-subagent": "workspace:*"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-jobs": { "optional": true },
     "@deepseek-ai/dsh-subagent": {
       "optional": true
     }

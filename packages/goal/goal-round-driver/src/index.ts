@@ -12,12 +12,14 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subagent'
+import { diagnoseRound, type CallFacts } from './diagnostics.ts'
+import { checkWait, registration, waitProjection } from './wait.ts'
 import { renderGoalRoundPrompt } from './prompt.ts'
 
 export { renderGoalRoundPrompt } from './prompt.ts'
 
 export const name = 'goal-round-driver'
-export const inject = ['agents', 'goals', 'sessions']
+export const inject = ['agents', 'goals', 'sessions', 'sessionProjections']
 
 /** Identity reserved before a goal continuation enters the agent inbox. */
 interface RoundIdentity {
@@ -27,14 +29,12 @@ interface RoundIdentity {
 }
 
 /** One queued, claimed, or admitted goal message retained until whole-agent quiescence. */
-interface RoundAttempt extends RoundIdentity {
+interface RoundAttempt extends RoundIdentity, CallFacts {
   readonly messageId: MessageId
   readonly content: ContentBlock[]
   phase: 'queued' | 'claimed' | 'admitted'
   cancelled: boolean
   stale: boolean
-  calledTool?: boolean
-  reportedMissing?: boolean
 }
 
 /** Serialized process-local scheduling state for one exact Agent lifecycle. */
@@ -43,6 +43,7 @@ interface DriverState {
   attempt: RoundAttempt | undefined
   missingRounds?: number
   toolCount?: number
+  wakeReason?: string
   competingQueued: boolean
   needsCheckpoint: boolean
   requested: boolean
@@ -78,7 +79,8 @@ function renderThrown(value: unknown): string {
 }
 
 /** Install automatic same-session continuation and its race fences. */
-export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } = {}): void {
+export async function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } = {}): Promise<void> {
+  const waits = await ctx.sessionProjections.register(waitProjection)
   const states = new Map<Agent, DriverState>()
   // Releases drivers still joining subagents when the plugin unloads.
   const unloading = Promise.withResolvers<void>()
@@ -175,6 +177,22 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
 
     const goal = currentGoal(state)
     if (!drivable(goal)) return
+    const snapshot = waits.stateOf(agent.session)
+    const wait = snapshot.wait
+    if (wait && wait.sessionId === agent.id && wait.goalId === goal.id && wait.revision === goal.revision) {
+      const outcome = checkWait(ctx, agent, snapshot, wait.condition)
+      if (!outcome) return
+      const { reason } = outcome
+      if (!outcome.ready) {
+        ctx.goals.block(agent, goalRef(goal), { code: 'missing-job', message: reason })
+        return
+      }
+      agent.session.append('goal/wake', { ...wait, reason })
+      state.wakeReason = reason
+      state.needsCheckpoint = true
+      state.requested = true
+      return
+    }
     // A round started while descendants progress would only wait for them.
     // Every goal mutation requests a checkpoint, so passing the recheck
     // proves this goal view is still current.
@@ -193,6 +211,7 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
 
     const round = goal.roundsStarted + 1
     const content = renderGoalRoundPrompt(goal, round)
+    if (state.wakeReason) content.push({ type: 'text', text: 'Goal dependency resolved: ' + JSON.stringify(state.wakeReason) })
     const message = createUserMessage({
       content,
       source: { kind: 'goal', goalId: goal.id, revision: goal.revision, round },
@@ -263,6 +282,30 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
   // One composite effect keeps the step fence installed until this
   // plugin's own scheduling tasks settle.
   ctx.effect(function* () {
+    ctx.on('goal/wait', (agent, ref, condition) => {
+      const goal = ctx.goals.get(agent)
+      if (!drivable(goal) || goal.id !== ref.id || goal.revision !== ref.revision) {
+        throw new Error('Goal wait requires the current active, armed revision')
+      }
+      const state = stateFor(agent)
+      if (state.attempt && state.attempt.phase !== 'admitted') throw new Error('Goal round already reserved')
+      const wait = registration(agent, goal, condition)
+      const before = checkWait(ctx, agent, waits.stateOf(agent.session), wait.condition)
+      if (before && !before.ready) {
+        return ctx.goals.block(agent, ref, { code: 'missing-job', message: before.reason })
+      }
+      agent.session.append('goal/wait', wait)
+      state.needsCheckpoint = true
+      state.missingRounds = 0
+      // drive rechecks the records after registration and again after each matching notification.
+      requestDrive(state)
+      return goal
+    })
+    ctx.on('tools/change', () => {
+      for (const state of states.values()) {
+        if (waits.stateOf(state.agent.session).wait?.condition.kind === 'tool') requestDrive(state)
+      }
+    })
     ctx.on('agent/error', ({ agent }) => {
       const state = stateFor(agent)
       disarm(state)
@@ -307,6 +350,7 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
       const state = stateFor(agent)
       state.needsCheckpoint = true
       state.missingRounds = 0
+      delete state.wakeReason
       // A host-initiated pause stops goal execution: abort the live turn so the
       // model cannot keep acting or resume in the same turn. A model-initiated
       // pause (update_goal inside its own turn) finishes normally.
@@ -345,12 +389,22 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
       if (agent === undefined || agent.session !== session) return
       const state = stateFor(agent)
       switch (event.type) {
+        case 'job/settled': {
+          const wait = waits.stateOf(session).wait
+          if (wait?.sessionId === session.id && event.data.owner === session.id
+            && wait.condition.kind === 'jobs' && wait.condition.ids.includes(event.data.jobId)) {
+            state.needsCheckpoint = true
+            requestDrive(state)
+          }
+          return
+        }
         case 'user/message':
+          delete state.wakeReason
           if (state.attempt !== undefined && event.data.id === state.attempt.messageId) {
             state.attempt.phase = 'admitted'
           } else {
             state.missingRounds = 0
-            if (state.attempt) state.attempt.reportedMissing = false
+            if (event.data.source.kind === 'user') state.needsCheckpoint = true
           }
           return
         case 'request/header':
@@ -361,19 +415,23 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
           if (config.diagnoseMissingTools === false || attempt?.phase !== 'admitted') return
           for (const block of event.data.message.content) {
             if (block.type === 'tool-call') attempt.calledTool = true
-            if (block.type === 'text') {
-              attempt.reportedMissing = /(?:没有|未提供|无法调用|未暴露).{0,18}工具|工具.{0,8}不可用|no (?:available |callable )?tools|tools (?:are )?unavailable/i.test(block.text)
-                && !/等待|后台任务|waiting|background job/i.test(block.text)
-            }
           }
           return
         }
+        case 'tool/result':
+          if (state.attempt?.phase === 'admitted') {
+            if (event.data.message.isError) state.attempt.failureCode = event.data.error?.code ?? 'UNKNOWN'
+            else state.attempt.succeeded = true
+          }
+          return
         case 'turn/end':
-          if (event.data.reason.kind === 'completed' && state.attempt?.reportedMissing
-            && !state.attempt.calledTool && !state.attempt.stale && !state.competingQueued) {
+          if (config.diagnoseMissingTools !== false && event.data.reason.kind === 'completed'
+            && state.attempt?.phase === 'admitted' && !state.attempt.stale && !state.competingQueued
+            && !waits.stateOf(session).wait && !state.attempt.succeeded) {
             state.missingRounds = (state.missingRounds ?? 0) + 1
             if (state.missingRounds === 3) {
-              ctx.logger.warn(`goal-round-driver: 3 rounds reported unavailable tools without calls, request tools=${state.toolCount ?? 'unknown'}`)
+              const cause = diagnoseRound(state.attempt, state.toolCount)
+              ctx.logger.warn(`goal-round-driver: 3 rounds without successful calls, latest=${cause}, request tools=${state.toolCount ?? 'unknown'}`)
             }
           } else state.missingRounds = 0
           if (event.data.reason.kind === 'max-tokens') {
@@ -417,7 +475,18 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
     ctx.on('agent/pre-step', async ({ agent, messages, signal }, next): Promise<PreStepDecision> => {
       const submitted = messages.find((message): message is UserMessage & { source: GoalMessageSource } =>
         isGoalRoundSource(message.source))
-      if (submitted === undefined) return next()
+      if (submitted === undefined) {
+        // A wait tool ends the current turn at its next empty step. A queued
+        // human message still owns its step and consumes the wait on commit.
+        if (!messages.length) {
+          const wait = waits.stateOf(agent.session).wait
+          if (wait?.sessionId === agent.id) {
+            const goal = ctx.goals.get(agent)
+            if (drivable(goal) && wait.goalId === goal.id && wait.revision === goal.revision) return { kind: 'reject' }
+          }
+        }
+        return next()
+      }
       const { content, source } = submitted
       const state = stateFor(agent)
       let valid = false
@@ -492,7 +561,7 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
     // composite effect removes listeners only after its promise settles.
     yield async () => {
       unloading.resolve()
-      const waits: Promise<void>[] = []
+      const pending: Promise<void>[] = []
       for (const state of states.values()) {
         state.stopping = true
         disarm(state)
@@ -502,12 +571,12 @@ export function apply(ctx: Context, config: { diagnoseMissingTools?: boolean } =
           /* v8 ignore next -- followup reserves the live agent before publishing a queued attempt */
           if (state.agent.status === 'running') {
             state.agent.cancel({ kind: 'parent' })
-            waits.push(state.agent.whenIdle())
+            pending.push(state.agent.whenIdle())
           }
         }
-        if (state.run !== undefined) waits.push(state.run)
+        if (state.run !== undefined) pending.push(state.run)
       }
-      await Promise.allSettled(waits)
+      await Promise.allSettled(pending)
       states.clear()
     }
   }, 'goal-round-driver lifecycle')

@@ -46,9 +46,9 @@ interface ResolvedConfig {
   readonly blockedAfterConsecutiveRounds: number
 }
 
-type UpdateAction = 'edit' | 'pause' | 'resume' | 'complete' | 'blocked'
+type UpdateAction = 'wait' | 'edit' | 'pause' | 'resume' | 'complete' | 'blocked'
 
-const UPDATE_ACTIONS: UpdateAction[] = ['edit', 'pause', 'resume', 'complete', 'blocked']
+const UPDATE_ACTIONS: UpdateAction[] = ['wait', 'edit', 'pause', 'resume', 'complete', 'blocked']
 
 const CREATE_DESCRIPTION =
   'Create a persisted goal that keeps this session working across automatic continuation rounds. '
@@ -248,7 +248,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.tools.register(defineTool({
     name: 'update_goal',
     host: 'independent',
-    description: 'Update the current goal.',
+    description: 'Update the current goal. Use wait only when no independent work remains. '
+      + 'Then finish your response without polling. Human input interrupts any wait.',
     parameters: {
       goal_id: { type: 'string', required: true, description: 'Exact id returned by get_goal.' },
       revision: { type: 'number', required: true, description: 'Exact positive revision returned by get_goal.' },
@@ -261,6 +262,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       },
       objective: { type: 'string', description: 'Replacement objective; valid only with action edit.' },
       max_goal_rounds: { type: 'number', description: 'Replacement cap; valid only with action edit.' },
+      wait_for: { type: 'string', description: 'For wait only, specify user, tool, all or any (job IDs).' },
+      dependencies: { type: 'string', description: 'Comma-separated job IDs, one tool name, or empty for user.' },
       blocked_reason: {
         type: 'string',
         description: 'Required only with action blocked: the concrete condition that persisted across rounds and blocks progress.',
@@ -294,6 +297,19 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         return Promise.resolve(goalValue(goal))
       }
       const authority = completionAuthority(ctx, execution)
+      if (args.action === 'wait') {
+        const mode = args.wait_for
+        const names = args.dependencies?.trim() ?? ''
+        const condition = mode === 'user' && !names ? { kind: 'user' } as const
+          : mode === 'tool' && names && !names.includes(',') ? { kind: 'tool', name: names } as const
+            : (mode === 'all' || mode === 'any') && names
+              ? { kind: 'jobs', mode, ids: names.split(',').map(id => id.trim()) } as const
+              : undefined
+        if (!condition) throw new HarnessError('Invalid goal wait condition', 'GOAL_TOOL_INVALID_UPDATE')
+        const goal = ctx.bail('goal/wait', execution.agent, ref, condition)
+        if (!goal) throw new HarnessError('Goal wait driver unavailable', 'GOAL_TOOL_INVALID_UPDATE')
+        return Promise.resolve(goalValue(goal))
+      }
       if (args.action === 'blocked'
         && (args.blocked_reason === undefined || args.blocked_reason.trim().length === 0)) {
         throw new HarnessError('blocked_reason is required with action blocked', 'GOAL_TOOL_INVALID_UPDATE')

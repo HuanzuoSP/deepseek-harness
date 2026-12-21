@@ -104,6 +104,8 @@ export type GoalErrorCode =
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    /** Register an explicit dependency after independent work is exhausted. @mode bail */
+    'goal/wait'(agent: Agent, ref: GoalRef, condition: GoalWaitCondition): GoalView | undefined
     /**
      * Goal mutation accepted by one live agent. The matching `goal/change`
      * session event has already committed. Listener failures are contained.
@@ -115,3 +117,9 @@ declare module '@deepseek-ai/cordis' {
     'goal/changed'(this: import('@deepseek-ai/dsh-scope').Scoped<Agent>, payload: { agent: Agent; change: GoalChanged }): void
   }
 }
+
+/** Only terminal job outcomes count toward a dependency. */
+export type GoalWaitCondition =
+  | { kind: 'jobs'; mode: 'any' | 'all'; ids: string[] }
+  | { kind: 'tool'; name: string }
+  | { kind: 'user' }

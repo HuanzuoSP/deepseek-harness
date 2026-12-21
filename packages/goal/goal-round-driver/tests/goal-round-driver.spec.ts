@@ -1,3 +1,10 @@
+import { diagnoseRound } from '../src/diagnostics.ts'
+import * as toolGoal from '@deepseek-ai/dsh-tool-goal'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { execFile } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
+import type { JobOutcome } from '@deepseek-ai/dsh-jobs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -201,9 +208,9 @@ describe('goal-round outcome policy', () => {
 describe('same-session goal driving', () => {
   it.each([
     ['当前没有可调用的工具', 1],
-    ['等待后台任务，目前没有可调用的工具', 0],
-    ['Drafting another paragraph', 0],
-  ] as const)('diagnoses repeated tool absence once without changing the cap: %s', async (reply, expected) => {
+    ['等待后台任务，目前没有可调用的工具', 1],
+    ['Drafting another paragraph', 1],
+  ] as const)('diagnoses repeated call-free rounds independent of reply text once without changing the cap: %s', async (reply, expected) => {
     const test = await harness(Array.from({ length: 60 }, () => textResponse(reply)))
     const warn = vi.spyOn(test.ctx.logger, 'warn')
     test.ctx.goals.create(test.agent, { objective: 'controlled continuation', maxGoalRounds: 60 })
@@ -1311,5 +1318,181 @@ describe('same-session goal driving', () => {
     await handle.dispose()
 
     expect(test.ctx.agents.get(handle.agent.id)).toBeUndefined()
+  })
+})
+
+async function jobHarness() {
+  const test = await harness([textResponse('done'), textResponse('extra')])
+  const { ctx, agent } = test
+  await ctx.plugin(LocalJobRegistry, {})
+  ctx.jobs.attachController('goal-test')
+  function start() {
+    const task = Promise.withResolvers<JobOutcome>()
+    const id = ctx.jobs.start({
+      kind: 'bash', label: 'compile', owner: agent.id,
+      run: () => ({ done: task.promise, cancel: () => task.resolve({ status: 'killed' }) }),
+    })
+    return { id, settle: task.resolve }
+  }
+  function create() {
+    return ctx.goals.create(agent, { objective: 'verify compile', maxGoalRounds: 1 })
+  }
+  return { ...test, start, create }
+}
+
+const drain = () => new Promise<void>(resolve => setImmediate(resolve))
+
+describe('goal diagnostics', () => {
+  it('separates absent tools, unused tools, rejection, failure and mixed results', () => {
+    expect(diagnoseRound({}, 0)).toBe('empty catalog')
+    expect(diagnoseRound({}, 3)).toBe('model made no call')
+    expect(diagnoseRound({ failureCode: 'APPROVAL_REJECTED' }, 3)).toBe('authorization denied')
+    expect(diagnoseRound({ failureCode: 'TIMEOUT' }, 3)).toBe('execution failed')
+    expect(diagnoseRound({ succeeded: true, failureCode: 'TIMEOUT' }, 3)).toBeUndefined()
+  })
+})
+
+describe('explicit goal dependencies', () => {
+  it('reports a missing job at registration without repeatedly prompting', async () => {
+    const { ctx, agent, adapter, create } = await jobHarness()
+    const goal = create()
+    ctx.bail('goal/wait', agent, goal, { kind: 'jobs', mode: 'all', ids: ['lost'] })
+    await drain()
+    expect(ctx.goals.get(agent)?.blockedReason?.message).toBe('Missing job record: lost')
+    expect(adapter.requests).toHaveLength(0)
+  })
+
+  it('ends the calling turn without a second model request when update_goal registers a wait', async () => {
+    const { ctx, agent, adapter } = await harness([() => {
+      const goal = ctx.goals.get(agent)!
+      return [
+        { type: 'block-start', index: 0, blockType: 'tool-call' },
+        { type: 'block-end', index: 0, block: {
+          type: 'tool-call', id: brandString<ToolCallId>('wait-1'), name: 'update_goal',
+          arguments: JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'wait', wait_for: 'user' }),
+        } },
+        { type: 'finish', reason: { kind: 'tool-calls' } },
+      ]
+    }])
+    await ctx.plugin(toolGoal, {})
+    ctx.goals.create(agent, { objective: 'wait for choice', maxGoalRounds: 3 })
+    await waitForRequests(adapter, 1)
+    await agent.whenIdle()
+    await drain()
+    expect(agent.session.snapshotEvents().filter(e => e.type === 'goal/wait')).toHaveLength(1)
+    expect(ctx.goals.get(agent)).toMatchObject({ roundsStarted: 1, activation: 'armed' })
+    expect(adapter.requests).toHaveLength(1)
+  })
+
+  it('blocks once with the missing record after a registry disappears', async () => {
+    const { ctx, agent, adapter, start, create, driver } = await jobHarness()
+    const task = start()
+    const goal = create()
+    ctx.bail('goal/wait', agent, goal, { kind: 'jobs', mode: 'all', ids: [task.id] })
+    await drain()
+    await driver.dispose()
+    vi.spyOn(ctx.jobs, 'list').mockReturnValue([])
+    await ctx.plugin(goalSession)
+    ctx.goals.resume(agent, goal)
+    const blocked = await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(blocked?.blockedReason).toEqual({ code: 'missing-job', message: 'Missing job record: ' + task.id })
+    expect(adapter.requests).toHaveLength(0)
+    task.settle({ status: 'completed' })
+  })
+
+  it('spends no rounds for 30 minutes and consumes duplicate notifications once', async () => {
+    const { ctx, agent, adapter, start, create } = await jobHarness()
+    const task = start()
+    const goal = create()
+    ctx.bail('goal/wait', agent, goal, { kind: 'jobs', mode: 'all', ids: [task.id] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'setInterval'] })
+    try {
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000)
+      await drain()
+      expect(ctx.goals.get(agent)?.roundsStarted).toBe(0)
+      expect(adapter.requests).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    task.settle({ status: 'completed' })
+    await drain()
+    const event = agent.session.snapshotEvents().find(e => e.type === 'job/settled')
+    if (!event) throw new Error('missing settlement')
+    for (let i = 0; i < 10; i++) agent.session.append('job/settled', event.data)
+    await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(agent.session.snapshotEvents().filter(e => e.type === 'goal/wake')).toHaveLength(1)
+    expect(adapter.requests).toHaveLength(1)
+    expect(requestText(adapter.requests[0]!)).toContain(task.id + '=completed')
+  })
+
+  it.each(['any', 'all'] as const)('rechecks %s after restart, including prior failure and cancellation', async mode => {
+    const { ctx, agent, adapter, start, create } = await jobHarness()
+    const a = start()
+    const b = start()
+    a.settle({ status: 'failed' })
+    await drain()
+    ctx.jobs.remove(a.id, agent.id)
+    const goal = create()
+    ctx.bail('goal/wait', agent, goal, { kind: 'jobs', mode, ids: [a.id, b.id] })
+    await agentEvents(ctx, agent).serial('agent/created', { source: 'resume' })
+    await drain()
+    expect(adapter.requests).toHaveLength(0)
+    ctx.goals.resume(agent, goal)
+    await drain()
+    if (mode === 'all') {
+      expect(adapter.requests).toHaveLength(0)
+      b.settle({ status: 'killed' })
+    }
+    await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(requestText(adapter.requests[0]!)).toContain(a.id + '=failed')
+    if (mode === 'all') expect(requestText(adapter.requests[0]!)).toContain(b.id + '=killed')
+  })
+
+  it('does not wake paused or replacement goals', async () => {
+    const { ctx, agent, start, create, adapter } = await jobHarness()
+    const task = start()
+    const goal = create()
+    ctx.bail('goal/wait', agent, goal, { kind: 'jobs', mode: 'any', ids: [task.id] })
+    const paused = ctx.goals.pause(agent, goal)
+    await drain()
+    expect(adapter.requests).toHaveLength(0)
+    ctx.goals.clear(agent, paused)
+    ctx.bail('goal/wait', agent, create(), { kind: 'user' })
+    task.settle({ status: 'completed' })
+    await drain()
+    expect(adapter.requests).toHaveLength(0)
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'continue now' }], source: { kind: 'user' } }))
+    await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(adapter.requests).toHaveLength(2)
+    expect(requestText(adapter.requests[0]!)).toContain('continue now')
+  })
+
+  it('wakes only for the requested tool', async () => {
+    const { ctx, agent, create, adapter } = await jobHarness()
+    ctx.bail('goal/wait', agent, create(), { kind: 'tool', name: 'restored' })
+    ctx.emit('tools/change')
+    await drain()
+    expect(adapter.requests).toHaveLength(0)
+    ctx.tools.register({ name: 'restored', description: 'restored', parameters: {}, output: { schema: { type: 'string' }, render: () => [] }, execute: async () => 'ok' })
+    await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(adapter.requests).toHaveLength(1)
+  })
+
+  it.runIf(process.env.DSH_TEST_XMAKE === '1')('runs an actual background Xmake task', async () => {
+    const { ctx, agent, create, adapter } = await jobHarness()
+    const id = ctx.jobs.start({
+      kind: 'bash', owner: agent.id, label: 'xmake lua',
+      run() {
+        const result = Promise.withResolvers<JobOutcome>()
+        const child = execFile('xmake', ['lua', fileURLToPath(new URL('./fixtures/wait.lua', import.meta.url))],
+          (error, stdout) => result.resolve({ status: !error && stdout.includes('goal-wait-xmake-ok') ? 'completed' : 'failed' }))
+        return { done: result.promise, cancel() { child.kill() } }
+      },
+    })
+    ctx.bail('goal/wait', agent, create(), { kind: 'jobs', mode: 'all', ids: [id] })
+    await drain()
+    expect(adapter.requests).toHaveLength(0)
+    await waitForGoal(ctx, agent, g => g?.phase === 'blocked')
+    expect(requestText(adapter.requests[0]!)).toContain(id + '=completed')
   })
 })

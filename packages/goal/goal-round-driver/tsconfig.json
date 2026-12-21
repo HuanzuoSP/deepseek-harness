@@ -8,6 +8,9 @@
     "src"
   ],
   "references": [
+    { "path": "../../jobs/jobs" },
+    { "path": "../../core/tools" },
+    { "path": "../../session/session-projection" },
     {
       "path": "../../../vendor/cosmokit"
     },
