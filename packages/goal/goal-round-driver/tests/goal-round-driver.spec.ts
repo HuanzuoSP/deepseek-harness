@@ -1322,8 +1322,8 @@ describe('same-session goal driving', () => {
   })
 })
 
-async function jobHarness() {
-  const test = await harness([textResponse('done'), textResponse('extra')])
+async function jobHarness(script: ScriptEntry[] = [textResponse('done'), textResponse('extra')], provider = 'mock') {
+  const test = await harness(script, provider)
   const { ctx, agent } = test
   await ctx.plugin(LocalJobRegistry, {})
   ctx.jobs.attachController('goal-test')
@@ -1354,6 +1354,55 @@ describe('goal diagnostics', () => {
 })
 
 describe('explicit goal dependencies', () => {
+  it.each(['codex-app-server', 'mock'])('gates relay receipts before job wake on %s', async provider => {
+    const script: ScriptEntry[] = []
+    const { ctx, agent, adapter, start, create } = await jobHarness(script, provider)
+    await ctx.plugin(toolGoal, {})
+    const job = start()
+    const relay = () => agent.steer(createUserMessage({
+      content: [{ type: 'text', text: 'progress' }],
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: brandString<SessionId>('worker') },
+    }))
+    const ids = provider === 'mock' ? ['first', 'second'] : ['first', 'second', 'third']
+    for (const id of ids) {
+      script.push(() => {
+        if (id === 'first') {
+          relay()
+          job.settle({ status: 'completed' })
+        }
+        return [
+          { type: 'block-start', index: 0, blockType: 'tool-call' },
+          { type: 'block-end', index: 0, block: {
+            type: 'tool-call', id: brandString<ToolCallId>(id), name: 'get_goal', arguments: '{}',
+          } },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ]
+      })
+    }
+    if (provider !== 'mock') script.push(textResponse('relay done'))
+    script.push(textResponse('goal done'))
+    ctx.bail('goal/wait', agent, create(), { kind: 'jobs', mode: 'all', ids: [job.id] })
+    await drain()
+    relay()
+    await waitForGoal(ctx, agent, goal => goal?.roundsStarted === 1)
+    await agent.whenIdle()
+    const events = agent.session.snapshotEvents()
+    const relayEnd = provider === 'mock' ? 'blocked' : 'completed'
+    expect(events.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind)).toEqual([relayEnd, 'completed'])
+    expect(events.filter(e => e.type === 'goal/wake')).toHaveLength(1)
+    expect(events.findIndex(e => e.type === 'goal/wake')).toBeGreaterThan(events.findIndex(e => e.type === 'turn/end'))
+    if (provider === 'mock') {
+      expect(adapter.requests).toHaveLength(3)
+      return
+    }
+    expect(adapter.requests).toHaveLength(5)
+    for (const [index, id] of ids.entries()) {
+      expect(adapter.requests[index + 1]?.messages).toContainEqual(expect.objectContaining({
+        role: 'tool', toolCallId: id, isError: false,
+      }))
+    }
+  })
+
   it('releases the remaining jobs after the first wait-any wake', async () => {
     const { ctx, agent, start, create } = await jobHarness()
     const a = start()

@@ -452,7 +452,10 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
         }
         case 'tool/result': {
           const wait = waits.stateOf(session).wait
-          if (wait?.sessionId === session.id && wait.waitId === state.registeredWait && !state.receiptSpent) {
+          // A relay can start another turn before goal/wake. Each committed
+          // result in that turn needs its own next-step handoff to Codex.
+          if (wait?.sessionId === session.id && !state.receiptSpent
+            && (state.registeredWait === undefined || state.registeredWait === wait.waitId)) {
             state.waitReceipt = { waitId: wait.waitId, turn: event.data.turn, step: event.data.step + 1 }
           }
           if (state.attempt?.phase === 'admitted') {
@@ -527,7 +530,8 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
               const pending = state.waitReceipt
               if (modelSelection.provider !== 'codex-app-server' || pending?.waitId !== wait.waitId
                 || pending.turn !== turn || pending.step !== step) return { kind: 'reject' }
-              state.receiptSpent = true
+              // Bound repeated wait calls only in the turn that registered the wait.
+              if (state.registeredWait === wait.waitId) state.receiptSpent = true
               delete state.waitReceipt
             }
           }
