@@ -44,6 +44,11 @@ interface DriverState {
   missingRounds?: number
   toolCount?: number
   wakeReason?: string
+  // A suspended provider turn may still need one result-bearing step.
+  waitReceipt?: { waitId: string; turn: number; step: number }
+  receiptSpent?: boolean
+  registeredWait?: string
+  readonly ownedJobs: Set<string>
   competingQueued: boolean
   needsCheckpoint: boolean
   requested: boolean
@@ -92,6 +97,7 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
     const state: DriverState = {
       agent,
       attempt: undefined,
+      ownedJobs: new Set(),
       competingQueued: false,
       needsCheckpoint: false,
       requested: false,
@@ -188,6 +194,11 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
         return
       }
       agent.session.append('goal/wake', { ...wait, reason })
+      // Under 'any', unfinished jobs revert to normal delivery as soon as
+      // the first settlement has been consumed.
+      if (wait.condition.kind === 'jobs') {
+        for (const id of wait.condition.ids) state.ownedJobs.delete(id)
+      }
       state.wakeReason = reason
       state.needsCheckpoint = true
       state.requested = true
@@ -295,11 +306,24 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
         return ctx.goals.block(agent, ref, { code: 'missing-job', message: before.reason })
       }
       agent.session.append('goal/wait', wait)
+      state.registeredWait = wait.waitId
+      if (wait.condition.kind === 'jobs') {
+        for (const id of wait.condition.ids) state.ownedJobs.add(id)
+      }
       state.needsCheckpoint = true
       state.missingRounds = 0
       // drive rechecks the records after registration and again after each matching notification.
       requestDrive(state)
       return goal
+    })
+    ctx.on('jobs/notice-claimed', (owner, id) => {
+      const agent = ctx.agents.get(owner)
+      if (!agent) return
+      // Keep ownership through pause or replacement so a late settlement
+      // cannot start an ordinary followup on the superseding goal.
+      if (states.get(agent)?.ownedJobs.delete(id)) return true
+      const wait = waits.stateOf(agent.session).wait
+      if (wait?.sessionId === owner && wait.condition.kind === 'jobs' && wait.condition.ids.includes(id)) return true
     })
     ctx.on('tools/change', () => {
       for (const state of states.values()) {
@@ -389,6 +413,11 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
       if (agent === undefined || agent.session !== session) return
       const state = stateFor(agent)
       switch (event.type) {
+        case 'turn/start':
+          delete state.waitReceipt
+          delete state.receiptSpent
+          delete state.registeredWait
+          return
         case 'job/settled': {
           const wait = waits.stateOf(session).wait
           if (wait?.sessionId === session.id && event.data.owner === session.id
@@ -404,7 +433,10 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
             state.attempt.phase = 'admitted'
           } else {
             state.missingRounds = 0
-            if (event.data.source.kind === 'user') state.needsCheckpoint = true
+            if (event.data.source.kind === 'user') {
+              state.ownedJobs.clear()
+              state.needsCheckpoint = true
+            }
           }
           return
         case 'request/header':
@@ -418,13 +450,19 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
           }
           return
         }
-        case 'tool/result':
+        case 'tool/result': {
+          const wait = waits.stateOf(session).wait
+          if (wait?.sessionId === session.id && wait.waitId === state.registeredWait && !state.receiptSpent) {
+            state.waitReceipt = { waitId: wait.waitId, turn: event.data.turn, step: event.data.step + 1 }
+          }
           if (state.attempt?.phase === 'admitted') {
             if (event.data.message.isError) state.attempt.failureCode = event.data.error?.code ?? 'UNKNOWN'
             else state.attempt.succeeded = true
           }
           return
+        }
         case 'turn/end':
+          delete state.waitReceipt
           if (config.diagnoseMissingTools !== false && event.data.reason.kind === 'completed'
             && state.attempt?.phase === 'admitted' && !state.attempt.stale && !state.competingQueued
             && !waits.stateOf(session).wait && !state.attempt.succeeded) {
@@ -472,7 +510,7 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
       && source.round === goal.roundsStarted + 1
     }
 
-    ctx.on('agent/pre-step', async ({ agent, messages, signal }, next): Promise<PreStepDecision> => {
+    ctx.on('agent/pre-step', async ({ agent, messages, signal, turn, step, modelSelection }, next): Promise<PreStepDecision> => {
       const submitted = messages.find((message): message is UserMessage & { source: GoalMessageSource } =>
         isGoalRoundSource(message.source))
       if (submitted === undefined) {
@@ -482,7 +520,16 @@ export async function apply(ctx: Context, config: { diagnoseMissingTools?: boole
           const wait = waits.stateOf(agent.session).wait
           if (wait?.sessionId === agent.id) {
             const goal = ctx.goals.get(agent)
-            if (drivable(goal) && wait.goalId === goal.id && wait.revision === goal.revision) return { kind: 'reject' }
+            if (drivable(goal) && wait.goalId === goal.id && wait.revision === goal.revision) {
+              // Codex delivers tool results on its next stream invocation. Ending
+              // the turn before that handoff strands a committed DSH receipt.
+              const state = stateFor(agent)
+              const pending = state.waitReceipt
+              if (modelSelection.provider !== 'codex-app-server' || pending?.waitId !== wait.waitId
+                || pending.turn !== turn || pending.step !== step) return { kind: 'reject' }
+              state.receiptSpent = true
+              delete state.waitReceipt
+            }
           }
         }
         return next()

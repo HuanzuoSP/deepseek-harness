@@ -43,6 +43,13 @@ export type {
 } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * A scheduler that already owns settlement delivery may suppress the default notice.
+     * @mode bail
+     */
+    'jobs/notice-claimed'(owner: SessionId, id: JobId): true | undefined
+  }
   interface Context {
     jobs: JobRegistry
   }

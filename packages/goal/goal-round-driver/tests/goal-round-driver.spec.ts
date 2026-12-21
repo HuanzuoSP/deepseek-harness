@@ -103,7 +103,7 @@ afterEach(async () => {
 })
 
 /** Mount a real loop with only its model scripted. */
-async function harness(script: ScriptEntry[]): Promise<Harness> {
+async function harness(script: ScriptEntry[], provider = 'mock'): Promise<Harness> {
   const ctx = new Context()
   contexts.push(ctx)
   await mountAgentLoopTestDependencies(ctx)
@@ -111,9 +111,9 @@ async function harness(script: ScriptEntry[]): Promise<Harness> {
   const driver = await ctx.plugin(goalSession)
   await ctx.plugin(AgentLoop, {})
   const adapter = new ScriptedAdapter(script)
-  ctx.llm.registerAdapter(['mock'], adapter)
+  ctx.llm.registerAdapter([provider], adapter)
   const agent = await ctx.agentLoop.create(brandString<SessionId>(`goal-session-${Math.random()}`), {
-    provider: 'mock',
+    provider,
     model: 'mock',
   })
   return { ctx, adapter, agent, driver }
@@ -1354,6 +1354,20 @@ describe('goal diagnostics', () => {
 })
 
 describe('explicit goal dependencies', () => {
+  it('releases the remaining jobs after the first wait-any wake', async () => {
+    const { ctx, agent, start, create } = await jobHarness()
+    const a = start()
+    const b = start()
+    const c = start()
+    ctx.bail('goal/wait', agent, create(), { kind: 'jobs', mode: 'any', ids: [a.id, b.id] })
+    expect(ctx.bail('jobs/notice-claimed', agent.id, c.id)).toBeUndefined()
+    a.settle({ status: 'completed' })
+    await waitForGoal(ctx, agent, goal => goal?.phase === 'blocked')
+    expect(ctx.bail('jobs/notice-claimed', agent.id, b.id)).toBeUndefined()
+    b.settle({ status: 'completed' })
+    c.settle({ status: 'completed' })
+  })
+
   it('admits both wait records on a fresh persistence reader', () => {
     expect(KNOWN_SESSION_EVENT_TYPES.has('goal/wait')).toBe(true)
     expect(KNOWN_SESSION_EVENT_TYPES.has('goal/wake')).toBe(true)
@@ -1368,27 +1382,28 @@ describe('explicit goal dependencies', () => {
     expect(adapter.requests).toHaveLength(0)
   })
 
-  it('ends the calling turn without a second model request when update_goal registers a wait', async () => {
-    const { ctx, agent, adapter } = await harness([() => {
-      const goal = ctx.goals.get(agent)!
-      return [
-        { type: 'block-start', index: 0, blockType: 'tool-call' },
-        { type: 'block-end', index: 0, block: {
-          type: 'tool-call', id: brandString<ToolCallId>('wait-1'), name: 'update_goal',
-          arguments: JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'wait', wait_for: 'user' }),
-        } },
-        { type: 'finish', reason: { kind: 'tool-calls' } },
-      ]
-    }])
-    await ctx.plugin(toolGoal, {})
-    ctx.goals.create(agent, { objective: 'wait for choice', maxGoalRounds: 3 })
-    await waitForRequests(adapter, 1)
-    await agent.whenIdle()
-    await drain()
-    expect(agent.session.snapshotEvents().filter(e => e.type === 'goal/wait')).toHaveLength(1)
-    expect(ctx.goals.get(agent)).toMatchObject({ roundsStarted: 1, activation: 'armed' })
-    expect(adapter.requests).toHaveLength(1)
-  })
+  it.each([['mock', 1], ['codex-app-server', 2]] as const)(
+    'bounds repeated wait calls on %s to %i requests including receipt delivery', async (provider, expected) => {
+      const { ctx, agent, adapter } = await harness([1, 2, 3].map(n => (): StreamChunk[] => {
+        const goal = ctx.goals.get(agent)!
+        return [
+          { type: 'block-start', index: 0, blockType: 'tool-call' },
+          { type: 'block-end', index: 0, block: {
+            type: 'tool-call', id: brandString<ToolCallId>('wait-' + n), name: 'update_goal',
+            arguments: JSON.stringify({ goal_id: goal.id, revision: goal.revision, action: 'wait', wait_for: 'user' }),
+          } },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ]
+      }), provider)
+      await ctx.plugin(toolGoal, {})
+      ctx.goals.create(agent, { objective: 'wait for choice', maxGoalRounds: 3 })
+      await waitForRequests(adapter, expected)
+      await agent.whenIdle()
+      await drain()
+      expect(agent.session.snapshotEvents().filter(e => e.type === 'goal/wait')).toHaveLength(expected)
+      expect(ctx.goals.get(agent)).toMatchObject({ roundsStarted: 1, activation: 'armed' })
+      expect(adapter.requests).toHaveLength(expected)
+    })
 
   it('blocks once with the missing record after a registry disappears', async () => {
     const { ctx, agent, adapter, start, create, driver } = await jobHarness()

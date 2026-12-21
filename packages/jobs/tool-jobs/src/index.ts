@@ -376,6 +376,9 @@ export function apply(ctx: Context, config: Config): void {
     // absent here when it left before settlement — and then no inbox is left.
     const owner = ctx.get('agents')?.get(event.job.owner)
     if (owner === undefined) return
+    // Keep the output readable via job_output, but never start a competing
+    // turn when another scheduler owns this specific job's completion.
+    if (ctx.bail('jobs/notice-claimed', owner.id, event.job.id)) return
     // A stream longer than the bound cannot fit, so the read stays in the
     // registry. A read whose result makes the notice too long is held for
     // `job_output`, whose result the tool pipeline bounds and spills.

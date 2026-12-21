@@ -805,6 +805,25 @@ describe('completion notices across scoped mounts', () => {
 })
 
 describe('completion notice delivery', () => {
+  it('retains durable settlements and normal notices for jobs outside a scheduler claim', async () => {
+    const { ctx } = await setup()
+    const followup = vi.fn()
+    const owner = await fakeAgent(ctx, 'sess-claims', { followup, status: 'idle' })
+    const first = producer({ owner: owner.id })
+    const other = producer({ owner: owner.id })
+    const claimed = ctx.jobs.start(first.spec)
+    const unclaimed = ctx.jobs.start(other.spec)
+    ctx.on('jobs/notice-claimed', (session, id) => session === owner.id && id === claimed ? true : undefined)
+    first.settle({ status: 'completed' })
+    await tick()
+    expect(followup).not.toHaveBeenCalled()
+    other.settle({ status: 'failed' })
+    await tick()
+    expect(followup).toHaveBeenCalledTimes(1)
+    expect(owner.session.snapshotEvents().flatMap(e => e.type === 'job/settled' ? [e.data.jobId] : []))
+      .toEqual([claimed, unclaimed])
+  })
+
   it('opens a turn on an idle owner when a job settles', async () => {
     const { ctx } = await setup()
     const inject = vi.fn()

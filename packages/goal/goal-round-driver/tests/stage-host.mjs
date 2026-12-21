@@ -16,8 +16,8 @@ const sha = data => createHash('sha256').update(data).digest('hex')
 const source = resolve(process.argv[2], 'desktop/resources/app.asar')
 const output = fs.mkdtempSync(resolve('node_modules/.m2-'))
 const target = join(output, 'app.asar')
-const packages = ['goal-round-driver', 'tool-goal', 'session']
-const packageDir = name => 'packages/' + (name === 'session' ? 'core' : 'goal') + '/' + name
+const packages = ['goal-round-driver', 'tool-goal', 'session', 'tool-jobs']
+const packageDir = name => 'packages/' + (name === 'session' ? 'core' : name === 'tool-jobs' ? 'jobs' : 'goal') + '/' + name
 execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-b', ...packages.map(packageDir)])
 const { header, headerSize } = asar.getRawHeader(source)
 const original = fs.readFileSync(source)
@@ -34,7 +34,7 @@ for (const name of packages) {
     dts: false, clean: false, logLevel: 'error',
   })
   const code = fs.readFileSync(join(output, name, 'index.js'))
-  assert(code.includes('goal/wait'))
+  assert(code.includes(name === 'tool-jobs' ? 'jobs/notice-claimed' : 'goal/wait'))
   const path = join('dsh/node_modules/@deepseek-ai/dsh-' + name, 'lib/index.js')
   replacements.set(path, code)
   const entry = path.split(sep).reduce((node, part) => node.files[part], header)
